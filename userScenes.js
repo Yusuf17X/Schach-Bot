@@ -12,11 +12,15 @@ const {
 
 const { timeIt, isCancel, mainMenuKeyboard } = require("./utils");
 
+// Shows the classes menu. Returns true on success, false if the scene was
+// left because the stage no longer exists. It does NOT move the wizard
+// forward — callers decide which step should be active afterwards.
 const showClassesMenu = async (ctx, stageId) => {
   const stage = await Stage.findById(stageId);
   if (!stage) {
     await ctx.reply("⚠️ المرحلة غير موجودة.", mainMenuKeyboard(ctx));
-    return ctx.scene.leave();
+    await ctx.scene.leave();
+    return false;
   }
 
   // Store stage so next step can handle Homework/Schedule buttons
@@ -42,7 +46,32 @@ const showClassesMenu = async (ctx, stageId) => {
     Markup.keyboard(buttons).resize(),
   );
 
-  return ctx.wizard.next();
+  return true;
+};
+
+// Answers a callback query without ever throwing (expired / already answered)
+const answerCb = async (ctx, extra) => {
+  try {
+    if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery(extra);
+  } catch {
+    /* ignore */
+  }
+};
+
+// Reply-keyboard used by regular users while browsing a class's LAB lectures
+const buildLabUserKeyboard = (labLectures) => {
+  const rows = (labLectures || []).map((l) => [l.title]);
+  rows.unshift(["🔙 Theory Lectures"]);
+  rows.push(["🔙 العودة الى المواد", "🔝 القائمة الرئيسية"]);
+  return Markup.keyboard(rows).resize();
+};
+
+// Reply-keyboard used by regular users while browsing a class's THEORY lectures
+const buildUserKeyboard = (lectures, labLectures) => {
+  const rows = (lectures || []).map((l) => [l.title]);
+  if (labLectures && labLectures.length > 0) rows.unshift(["🔬 Lab Lectures"]);
+  rows.push(["🔙 العودة الى المواد", "🔝 القائمة الرئيسية"]);
+  return Markup.keyboard(rows).resize();
 };
 
 const chooseStageWizard = new Scenes.WizardScene(
@@ -85,22 +114,53 @@ const chooseStageWizard = new Scenes.WizardScene(
 const browseClassesWizard = new Scenes.WizardScene(
   "BROWSE_CLASSES_SCENE",
   async (ctx) => {
+    // An inline button from a lecture list must never be treated as a class
+    // name — just tell the user to pick a class.
+    if (ctx.callbackQuery) {
+      return answerCb(ctx, {
+        text: "⚠️ اختار مادة من الازرار.",
+        show_alert: true,
+      });
+    }
+
     const user = ctx.state.dbUser;
 
     if (!user.stageId) {
       return ctx.scene.enter("CHOOSE_STAGE_SCENE");
     }
 
-    return await showClassesMenu(ctx, user.stageId);
+    const shown = await showClassesMenu(ctx, user.stageId);
+    if (!shown) return; // showClassesMenu already left the scene
+
+    return ctx.wizard.next();
   },
   async (ctx) => {
+    // Inline buttons of the lecture lists can be clicked while the wizard is
+    // still sitting on this step (right after the classes menu was re-opened,
+    // for example). Forward them to the lecture step instead of falling into
+    // the "pick a class" branch below, which only understands plain text.
+    if (ctx.callbackQuery) {
+      ctx.wizard.selectStep(2);
+      return browseClassesWizard.steps[2](ctx, () => {});
+    }
+
     const text = ctx.message?.text;
+    if (!text) return;
+
     if (isCancel(text)) {
       await ctx.reply("🔝 القائمة الرئيسية", mainMenuKeyboard(ctx));
       return ctx.scene.leave();
     }
 
-    const { stage } = ctx.wizard.state;
+    let { stage } = ctx.wizard.state;
+    if (!stage && ctx.state.dbUser?.stageId) {
+      stage = await Stage.findById(ctx.state.dbUser.stageId);
+      if (stage) ctx.wizard.state.stage = stage;
+    }
+    if (!stage) {
+      await ctx.reply("⚠️ المرحلة غير موجودة.", mainMenuKeyboard(ctx));
+      return ctx.scene.leave();
+    }
 
     // Handle Homework/Schedule buttons without advancing the wizard step
     if (text === "📝 الواجبات" && stage.homeworkText) {
@@ -160,17 +220,9 @@ const browseClassesWizard = new Scenes.WizardScene(
       return Markup.inlineKeyboard(rows);
     }
 
-    function buildUserKeyboard(lectures, labLectures) {
-      const rows = lectures.map((l) => [l.title]);
-      if (labLectures && labLectures.length > 0) {
-        rows.unshift(["🔬 Lab Lectures"]);
-      }
-      rows.push(["🔙 العودة الى المواد", "🔝 القائمة الرئيسية"]);
-      return Markup.keyboard(rows).resize();
-    }
-
     ctx.wizard.state.buildAdminKeyboard = buildAdminKeyboard;
-    ctx.wizard.state.buildUserKeyboard = buildUserKeyboard;
+    // Which lecture list the reply-keyboard is currently showing
+    ctx.wizard.state.view = "theory";
 
     // Build keyboard based on user role
     let keyboard;
@@ -198,7 +250,7 @@ const browseClassesWizard = new Scenes.WizardScene(
         delete ctx.wizard.state.renamingLab;
 
         const lectures = isLab ? ctx.wizard.state.labLectures : ctx.wizard.state.theoryLectures;
-        const lecture = lectures[idx];
+        const lecture = lectures?.[idx];
         if (!lecture) return ctx.reply("⚠️ محاضرة غير موجودة.");
 
         const newName = text.trim();
@@ -253,14 +305,70 @@ const browseClassesWizard = new Scenes.WizardScene(
         return ctx.scene.leave();
       }
       if (text === "🔙 العودة الى المواد") {
-        return ctx.scene.enter("BROWSE_CLASSES_SCENE");
+        // Re-show the classes menu on the "pick a class" step, but keep the
+        // lecture state so the inline buttons of older messages still work.
+        const stageId =
+          ctx.wizard.state.stage?._id ?? ctx.state.dbUser?.stageId;
+        if (!stageId) {
+          await ctx.reply("⚠️ المرحلة غير موجودة.", mainMenuKeyboard(ctx));
+          return ctx.scene.leave();
+        }
+        ctx.wizard.selectStep(1);
+        return showClassesMenu(ctx, stageId);
       }
 
-      // Find and send the selected lecture
-      const lectures = ctx.wizard.state.theoryLectures;
+      // 🔬 Lab Lectures / 🔙 Theory Lectures – reply-keyboard buttons for
+      // regular users. They used to fall through to the lecture lookup below
+      // and answer "choose a lecture from the list" without doing anything.
+      if (text === "🔬 Lab Lectures" || text === "🔙 Theory Lectures") {
+        const showLab = text === "🔬 Lab Lectures";
+        const list = showLab
+          ? ctx.wizard.state.labLectures
+          : ctx.wizard.state.theoryLectures;
+
+        // State is gone (restart / scene re-entered) → start over.
+        if (!list) {
+          ctx.wizard.selectStep(1);
+          return browseClassesWizard.steps[1](ctx, () => {});
+        }
+
+        ctx.wizard.state.view = showLab ? "lab" : "theory";
+
+        const className = ctx.wizard.state.classId
+          ? (await Class.findOne({ _id: ctx.wizard.state.classId }))?.name || ""
+          : "";
+
+        if (showLab) {
+          if (list.length === 0)
+            return ctx.reply("⚠️ لا توجد محاضرات معمل حالياً في هاي المادة.");
+          return ctx.reply(
+            `🔬 ${className} - Lab Lectures\n\nاختر محاضرة:`,
+            buildLabUserKeyboard(list),
+          );
+        }
+
+        return ctx.reply(
+          `📖 ${className}\n\nاختر محاضرة:`,
+          buildUserKeyboard(list, ctx.wizard.state.labLectures),
+        );
+      }
+
+      // Find and send the selected lecture (from the list that is on screen)
+      const lectures =
+        ctx.wizard.state.view === "lab"
+          ? ctx.wizard.state.labLectures
+          : ctx.wizard.state.theoryLectures;
       const cleanTitle = text.replace(/▲\s*/g, "").replace(/▼\s*/g, "").trim();
-      const selectedLecture = lectures.find((l) => l.title === cleanTitle);
-      if (!selectedLecture) return ctx.reply("⚠️ اختر محاضرة من القائمة.");
+      const selectedLecture = lectures?.find((l) => l.title === cleanTitle);
+      if (!selectedLecture) {
+        // The classes reply-keyboard is still visible under the inline lecture
+        // list — let the "pick a class" step try the text instead of erroring.
+        ctx.wizard.selectStep(1);
+        const handled = await browseClassesWizard.steps[1](ctx, () => {});
+        // Not a class name either → stay on the lecture step.
+        if (ctx.wizard.cursor === 1) ctx.wizard.selectStep(2);
+        return handled;
+      }
 
       try {
         if (!selectedLecture.fileId) throw new Error("No file ID");
@@ -282,14 +390,22 @@ const browseClassesWizard = new Scenes.WizardScene(
 
     // Back to classes
     if (data === "back_to_classes") {
-      if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
-      return ctx.scene.enter("BROWSE_CLASSES_SCENE");
+      const stageId =
+        ctx.wizard.state.stage?._id ?? ctx.state.dbUser?.stageId;
+      if (!stageId) return answerCb(ctx, { text: "⚠️ المرحلة غير موجودة.", show_alert: true });
+      await answerCb(ctx);
+      // Stay on the "pick a class" step and keep the lecture state, so the
+      // inline buttons of older messages keep being processed afterwards.
+      ctx.wizard.selectStep(1);
+      return showClassesMenu(ctx, stageId);
     }
 
     // Show lab lectures for admin/owner
     if (data === "show_lab_lectures") {
-      if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
       const labLectures = ctx.wizard.state.labLectures;
+      if (!labLectures) return answerCb(ctx, { text: "⚠️ اختار مادة من الازرار.", show_alert: true });
+      await answerCb(ctx);
+      ctx.wizard.state.view = "lab";
       const selectedClassId = ctx.wizard.state.classId;
       const className = (await Class.findOne({ _id: selectedClassId }))?.name || "";
 
@@ -311,17 +427,25 @@ const browseClassesWizard = new Scenes.WizardScene(
         return Markup.inlineKeyboard(rows);
       }
 
-      await ctx.editMessageText(
-        `🔬 ${className} - Lab Lectures\n\nاختر محاضرة:`,
-        buildLabAdminKeyboard(labLectures)
-      );
+      try {
+        await ctx.editMessageText(
+          `🔬 ${className} - Lab Lectures\n\nاختر محاضرة:`,
+          buildLabAdminKeyboard(labLectures)
+        );
+      } catch (e) {
+        // "message is not modified" = double tap, not a real error
+        if (!String(e?.message).includes("message is not modified"))
+          console.error("editMessageText failed:", e.message);
+      }
       return;
     }
 
     // Show theory lectures (back from lab view)
     if (data === "show_theory_lectures") {
-      if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
       const theoryLectures = ctx.wizard.state.theoryLectures;
+      if (!theoryLectures) return answerCb(ctx, { text: "⚠️ اختار مادة من الازرار.", show_alert: true });
+      await answerCb(ctx);
+      ctx.wizard.state.view = "theory";
       const labLectures = ctx.wizard.state.labLectures;
       const selectedClassId = ctx.wizard.state.classId;
       const className = (await Class.findOne({ _id: selectedClassId }))?.name || "";
@@ -346,10 +470,16 @@ const browseClassesWizard = new Scenes.WizardScene(
         return Markup.inlineKeyboard(rows);
       }
 
-      await ctx.editMessageText(
-        `📖 ${className}\n\nاختر محاضرة:`,
-        buildAdminKeyboard(theoryLectures, labLectures)
-      );
+      try {
+        await ctx.editMessageText(
+          `📖 ${className}\n\nاختر محاضرة:`,
+          buildAdminKeyboard(theoryLectures, labLectures)
+        );
+      } catch (e) {
+        // "message is not modified" = double tap, not a real error
+        if (!String(e?.message).includes("message is not modified"))
+          console.error("editMessageText failed:", e.message);
+      }
       return;
     }
 
@@ -357,7 +487,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lecture_select_")) {
       const idx = parseInt(data.split("_")[2], 10);
       const lectures = ctx.wizard.state.theoryLectures;
-      const lecture = lectures[idx];
+      const lecture = lectures?.[idx];
       if (!lecture) { if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery(); return; }
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
@@ -382,7 +512,7 @@ const browseClassesWizard = new Scenes.WizardScene(
       const isUp = data.startsWith("lecture_up_");
       const idx = parseInt(data.split("_")[2], 10);
       const lectures = ctx.wizard.state.theoryLectures;
-      const lecture = lectures[idx];
+      const lecture = lectures?.[idx];
       if (!lecture) return;
 
       const swapIdx = isUp ? idx - 1 : idx + 1;
@@ -404,12 +534,13 @@ const browseClassesWizard = new Scenes.WizardScene(
 
       const selectedClassId = ctx.wizard.state.classId;
       const buildAdminKeyboard = ctx.wizard.state.buildAdminKeyboard;
+      const labLectures = ctx.wizard.state.labLectures;
 
       try {
         const className = (await Class.findOne({ _id: selectedClassId }))?.name || "";
         await ctx.editMessageText(
           `📖 ${className}\n\nاختر محاضرة:`,
-          buildAdminKeyboard(lectures)
+          buildAdminKeyboard(lectures, labLectures)
         );
       } catch (e) {
         console.error("editMessageText failed:", e.message);
@@ -421,7 +552,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lecture_rename_")) {
       const idx = parseInt(data.split("_")[2], 10);
       const lectures = ctx.wizard.state.theoryLectures;
-      const lecture = lectures[idx];
+      const lecture = lectures?.[idx];
       if (!lecture) return;
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
@@ -435,7 +566,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lecture_delete_")) {
       const idx = parseInt(data.split("_")[2], 10);
       const lectures = ctx.wizard.state.theoryLectures;
-      const lecture = lectures[idx];
+      const lecture = lectures?.[idx];
       if (!lecture) return;
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
@@ -470,7 +601,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lab_lecture_select_")) {
       const idx = parseInt(data.split("_")[3], 10);
       const labLectures = ctx.wizard.state.labLectures;
-      const lecture = labLectures[idx];
+      const lecture = labLectures?.[idx];
       if (!lecture) { if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery(); return; }
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
@@ -495,7 +626,7 @@ const browseClassesWizard = new Scenes.WizardScene(
       const isUp = data.startsWith("lab_lecture_up_");
       const idx = parseInt(data.split("_")[3], 10);
       const labLectures = ctx.wizard.state.labLectures;
-      const lecture = labLectures[idx];
+      const lecture = labLectures?.[idx];
       if (!lecture) return;
 
       const swapIdx = isUp ? idx - 1 : idx + 1;
@@ -551,7 +682,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lab_lecture_rename_")) {
       const idx = parseInt(data.split("_")[3], 10);
       const labLectures = ctx.wizard.state.labLectures;
-      const lecture = labLectures[idx];
+      const lecture = labLectures?.[idx];
       if (!lecture) return;
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
@@ -566,7 +697,7 @@ const browseClassesWizard = new Scenes.WizardScene(
     if (data.startsWith("lab_lecture_delete_")) {
       const idx = parseInt(data.split("_")[3], 10);
       const labLectures = ctx.wizard.state.labLectures;
-      const lecture = labLectures[idx];
+      const lecture = labLectures?.[idx];
       if (!lecture) return;
 
       if (typeof ctx.answerCbQuery === "function") await ctx.answerCbQuery();
